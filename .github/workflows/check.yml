@@ -1,0 +1,106 @@
+name: CHEM 2274 seat check
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: seatcheck
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check seats
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: |
+          cat > check.py <<'PYEOF'
+          """Check UNO's public class search for open CHEM 2274 lab seats and push an alert via ntfy."""
+          import json, os, re, sys, urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          URL = ("https://www.unomaha.edu/registrar/students/before-you-enroll/class-search/index.php"
+                 "?term=1271&session=&subject=CHEM&catalog_nbr=2274&career=&class_start_time=&class_end_time=&special=")
+          WATCH = {"001", "002", "003", "004", "005", "007", "009"}  # skip 006 (instructor) and 008 (current)
+          STATE = "state.json"
+          TOPIC = os.environ.get("NTFY_TOPIC", "")
+
+
+          def notify(title, msg, priority="high"):
+              print(f"NOTIFY: {title} | {msg}")
+              if not TOPIC:
+                  return
+              req = urllib.request.Request(f"https://ntfy.sh/{TOPIC}", data=msg.encode(),
+                                           headers={"Title": title, "Priority": priority, "Click": URL})
+              urllib.request.urlopen(req, timeout=20)
+
+
+          def parse(html):
+              out = {}
+              chunks = re.split(r"Section\s+(\d{3})\s*</th>", html)
+              for num, body in zip(chunks[1::2], chunks[2::2]):
+                  cls = re.search(r"Class Number</td><td[^>]*>\s*(\d+)", body)
+                  seats = re.search(r"Seats Available</td><td[^>]*>\s*(-?\d+)", body)
+                  when = re.search(r"Time</td><td[^>]*>\s*([^<]+?)\s*<", body)
+                  days = re.search(r"Days</td><td[^>]*>\s*([^<]+?)\s*<", body)
+                  if seats:
+                      out[num] = {"class": cls.group(1) if cls else "?", "seats": int(seats.group(1)),
+                                  "time": when.group(1) if when else "", "days": days.group(1) if days else ""}
+              return out
+
+
+          def main():
+              now = datetime.now(ZoneInfo("America/Chicago"))
+              if now.hour < 6 and os.environ.get("FORCE") != "1":
+                  print("Outside 6 AM - midnight Central; skipping.")
+                  return
+              try:
+                  state = json.load(open(STATE))
+              except Exception:
+                  state = {"open": [], "broken": False}
+
+              try:
+                  html = urllib.request.urlopen(urllib.request.Request(URL, headers={"User-Agent": "Mozilla/5.0"}),
+                                                timeout=30).read().decode("utf-8", "replace")
+                  sections = parse(html)
+              except Exception as e:
+                  sections, html = {}, str(e)
+
+              if not sections:
+                  if not state.get("broken"):
+                      notify("Seat checker problem", "Couldn't read the UNO class search. Check the GitHub Actions log.", "default")
+                      state["broken"] = True
+                  json.dump(state, open(STATE, "w"), indent=1)
+                  return
+              state["broken"] = False
+
+              open_now = sorted(s for s in WATCH if sections.get(s, {}).get("seats", 0) > 0)
+              newly = [s for s in open_now if s not in state.get("open", [])]
+              for s in newly:
+                  d = sections[s]
+                  notify(f"CHEM 2274 sec {s} OPEN",
+                         f"{d['seats']} seat(s) in section {s} ({d['days']} {d['time']}), class # {d['class']}. Swap in MavLINK now.")
+              print("Sections:", json.dumps(sections))
+              print("Watched open now:", open_now)
+              state["open"] = open_now
+              json.dump(state, open(STATE, "w"), indent=1)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          python3 check.py
+      - name: Save state
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: update seat state
+          file_pattern: state.json
